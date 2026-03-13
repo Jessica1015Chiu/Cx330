@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <title>Top-down Shooter - 完整版 (Boss & Reload System)</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #1a1a1a;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: white;
+            /* 讓滑鼠游標變成準星 */
+            cursor: crosshair;
+        }
+        canvas {
+            display: block;
+        }
+        #instructions {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            pointer-events: none;
+            color: #aaaaaa;
+            font-size: 14px;
+            line-height: 1.5;
+            text-shadow: 1px 1px 2px black;
+        }
+    </style>
+</head>
+<body>
+    <div id="instructions">
+        WASD: 移動 | 滑鼠左鍵: 射擊 | R: 手動換彈<br>
+        分數達到 500 分觸發 Boss 關卡！擊敗增加射速。
+    </div>
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    
+    function resizeCanvas() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // ==========================================
+    // 1. 音效系統 (使用 Web Audio API 合成簡單音效)
+    // ==========================================
+    let audioCtx;
+    function playSound(type) {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+
+        const osc = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+        osc.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+
+        if (type === 'shoot') {
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(250, now);
+            osc.frequency.exponentialRampToValueAtTime(40, now + 0.1);
+            gainNode.gain.setValueAtTime(0.05, now);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+            osc.start(now);
+            osc.stop(now + 0.1);
+        } else if (type === 'empty') { // 咔嗒聲
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(800, now);
+            osc.frequency.exponentialRampToValueAtTime(600, now + 0.05);
+            gainNode.gain.setValueAtTime(0.1, now);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+            osc.start(now);
+            osc.stop(now + 0.05);
+        } else if (type === 'hit') { // 擊中敵人
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(100, now);
+            gainNode.gain.setValueAtTime(0.05, now);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+            osc.start(now);
+            osc.stop(now + 0.1);
+        } else if (type === 'bossHit') { // 擊中Boss
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(80, now);
+            gainNode.gain.setValueAtTime(0.05, now);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+            osc.start(now);
+            osc.stop(now + 0.1);
+        }
+    }
+
+    // ==========================================
+    // 2. 遊戲變數與狀態
+    // ==========================================
+    let player = { x: canvas.width / 2, y: canvas.height / 2, size: 20, speed: 4 };
+    let keys = { w: false, a: false, s: false, d: false };
+    let mouse = { x: canvas.width / 2, y: canvas.height / 2, down: false };
+
+    let bullets = [];
+    let enemies = [];
+    let bossBullets =[];
+    
+    let score = 0;
+    let level = 1;
+    let gameOver = false;
+    let fireRate = 250; 
+    let lastShotTime = 0;
+    
+    // 生成控制
+    let enemySpawnRate = 1200;
+    let lastEnemySpawnTime = 0;
+
+    // 換彈系統
+    let ammo = 12;
+    const maxAmmo = 12;
+    let isReloading = false;
+    let reloadStartTime = 0;
+    const reloadDuration = 1500; // 1.5 秒
+    
+    // 視覺回饋變數
+    let textScale = 1;         // 警告文字縮放 (Tweening)
+    let flashGreenTime = 0;    // 換彈完成閃爍
+    
+    // Boss 關卡變數
+    let bossActive = false;
+    let bossTargetScore = 500;
+    let boss = null;
+
+    // ==========================================
+    // 3. 輸入事件監聽
+    // ==========================================
+    window.addEventListener('keydown', (e) => {
+        const k = e.key.toLowerCase();
+        if (k in keys) keys[k] = true;
+        // 按 R 手動換彈
+        if (k === 'r' && ammo < maxAmmo && !isReloading && !gameOver) startReload();
+    });
+
+    window.addEventListener('keyup', (e) => {
+        const k = e.key.toLowerCase();
+        if (k in keys) keys[k] = false;
+    });
+
+    window.addEventListener('mousemove', (e) => {
+        mouse.x = e.clientX;
+        mouse.y = e.clientY;
+    });
+
+    window.addEventListener('mousedown', (e) => {
+        if (e.button === 0) {
+            if (!audioCtx) playSound('empty'); // 啟動 AudioContext
+            mouse.down = true;
+            if (gameOver) restartGame();
+        }
+    });
+
+    window.addEventListener('mouseup', (e) => {
+        if (e.button === 0) mouse.down = false;
+    });
+
+    // ==========================================
+    // 4. 遊戲邏輯函數
+    // ==========================================
+    function startReload() {
+        isReloading = true;
+        reloadStartTime = Date.now();
+        playSound('empty');
+    }
+
+    function spawnEnemy() {
+        let x, y;
+        const side = Math.floor(Math.random() * 4);
+        const size = 20;
+        // 從螢幕邊緣生成
+        if (side === 0) { x = Math.random() * canvas.width; y = -size; }
+        else if (side === 1) { x = canvas.width + size; y = Math.random() * canvas.height; }
+        else if (side === 2) { x = Math.random() * canvas.width; y = canvas.height + size; }
+        else { x = -size; y = Math.random() * canvas.height; }
+
+        enemies.push({ x, y, size, speed: 2 + level * 0.3 });
+    }
+
+    function spawnBoss() {
+        enemies =[]; // 清空小怪
+        bossActive = true;
+        const bossSize = player.size * 5; // 體積是玩家的 5 倍大
+        boss = {
+            x: canvas.width / 2,
+            y: -bossSize,
+            size: bossSize,
+            hp: 50,     // 血量是玩家子彈傷害(1)的50倍
+            maxHp: 50,
+            speed: 1.2,
+            lastAttackTime: Date.now()
+        };
+    }
+
+    function restartGame() {
+        player.x = canvas.width / 2;
+        player.y = canvas.height / 2;
+        score = 0;
+        level = 1;
+        ammo = maxAmmo;
+        isReloading = false;
+        fireRate = 250;
+        bossActive = false;
+        bossTargetScore = 500;
+        boss = null;
+        bullets = [];
+        enemies =[];
+        bossBullets =[];
+        gameOver = false;
+        lastShotTime = 0;
+        lastEnemySpawnTime = Date.now();
+    }
+
+    function update() {
+        if (gameOver) return;
+        const now = Date.now();
+
+        // --- 換彈判定 ---
+        if (isReloading) {
+            if (now - reloadStartTime > reloadDuration) {
+                ammo = maxAmmo;
+                isReloading = false;
+                flashGreenTime = now; // 觸發綠光特效
+            }
+        }
+
+        // --- 玩家移動 ---
+        if (keys.w && player.y > player.size / 2) player.y -= player.speed;
+        if (keys.s && player.y < canvas.height - player.size / 2) player.y += player.speed;
+        if (keys.a && player.x > player.size / 2) player.x -= player.speed;
+        if (keys.d && player.x < canvas.width - player.size / 2) player.x += player.speed;
+
+        // --- 射擊邏輯與文字縮放特效 ---
+        if (textScale > 1) textScale = Math.max(1, textScale - 0.05); // 讓文字縮回原大小
+
+        if (mouse.down && now - lastShotTime > fireRate) {
+            if (isReloading) {
+                // 換彈中無法射擊
+            } else if (ammo > 0) {
+                ammo--;
+                lastShotTime = now;
+                playSound('shoot');
+
+                // 滑鼠瞄準角度計算 (Trigonometry)
+                const angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+                const speed = 15;
+                bullets.push({
+                    x: player.x,
+                    y: player.y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed,
+                    radius: 4
+                });
+
+                if (ammo === 0) startReload(); // 耗盡自動換彈
+            } else {
+                // 沒子彈且試圖射擊：播放空槍音效並放大文字
+                if (now - lastShotTime > 200) { 
+                    playSound('empty');
+                    textScale = 1.6; // 瞬間放大文字
+                    lastShotTime = now;
+                }
+            }
+        }
+
+        // --- 子彈移動與邊界回收 ---
+        for (let i = bullets.length - 1; i >= 0; i--) {
+            let b = bullets[i];
+            b.x += b.vx;
+            b.y += b.vy;
+            if (b.x < 0 || b.x > canvas.width || b.y < 0 || b.y > canvas.height) {
+                bullets.splice(i, 1);
+            }
+        }
+
+        // --- 狀態分歧：一般小怪 或 Boss ---
+        if (!bossActive) {
+            // 小怪生成
+            if (now - lastEnemySpawnTime > enemySpawnRate) {
+                spawnEnemy();
+                lastEnemySpawnTime = now;
+            }
+
+            // 小怪移動與碰撞
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                let e = enemies[i];
+                const angle = Math.atan2(player.y - e.y, player.x - e.x);
+                e.x += Math.cos(angle) * e.speed;
+                e.y += Math.sin(angle) * e.speed;
+
+                // 碰到玩家
+                if (Math.hypot(player.x - e.x, player.y - e.y) < player.size / 2 + e.size / 2) {
+                    gameOver = true;
+                }
+
+                // 被子彈打中
+                for (let j = bullets.length - 1; j >= 0; j--) {
+                    let b = bullets[j];
+                    if (Math.hypot(b.x - e.x, b.y - e.y) < e.size / 2 + b.radius) {
+                        playSound('hit');
+                        enemies.splice(i, 1);
+                        bullets.splice(j, 1);
+                        score += 10;
+                        
+                        // 觸發魔王
+                        if (score >= bossTargetScore && !bossActive) spawnBoss();
+                        break;
+                    }
+                }
+            }
+        } else if (boss) {
+            // --- 魔王邏輯 ---
+            // 慢慢追蹤玩家
+            const angle = Math.atan2(player.y - boss.y, player.x - boss.x);
+            boss.x += Math.cos(angle) * boss.speed;
+            boss.y += Math.sin(angle) * boss.speed;
+
+            // 玩家撞到Boss
+            if (Math.hypot(player.x - boss.x, player.y - boss.y) < player.size / 2 + boss.size / 2) {
+                gameOver = true;
+            }
+
+            // Boss 被子彈打中
+            for (let j = bullets.length - 1; j >= 0; j--) {
+                let b = bullets[j];
+                if (Math.hypot(b.x - boss.x, b.y - boss.y) < boss.size / 2 + b.radius) {
+                    playSound('bossHit');
+                    bullets.splice(j, 1);
+                    boss.hp -= 1;
+                    
+                    if (boss.hp <= 0) {
+                        score += 500;
+                        bossActive = false;
+                        boss = null;
+                        level++;
+                        fireRate = Math.max(80, fireRate - 40); // 獎勵：增加射速
+                        bossTargetScore += 1000 * level; // 下一次Boss分數提高
+                        break;
+                    }
+                }
+            }
+
+            // Boss 360 度散彈攻擊 (每3秒)
+            if (boss && now - boss.lastAttackTime > 3000) {
+                boss.lastAttackTime = now;
+                const bulletCount = 16 + level * 4; // 隨等級增加子彈密度
+                for (let i = 0; i < bulletCount; i++) {
+                    const blastAngle = (i * 2 * Math.PI) / bulletCount;
+                    bossBullets.push({
+                        x: boss.x,
+                        y: boss.y,
+                        vx: Math.cos(blastAngle) * 4,
+                        vy: Math.sin(blastAngle) * 4,
+                        radius: 8
+                    });
+                }
+            }
+        }
+
+        // --- Boss 子彈移動與判定 ---
+        for (let i = bossBullets.length - 1; i >= 0; i--) {
+            let bb = bossBullets[i];
+            bb.x += bb.vx;
+            bb.y += bb.vy;
+            
+            if (bb.x < 0 || bb.x > canvas.width || bb.y < 0 || bb.y > canvas.height) {
+                bossBullets.splice(i, 1);
+                continue;
+            }
+
+            if (Math.hypot(player.x - bb.x, player.y - bb.y) < player.size / 2 + bb.radius) {
+                gameOver = true;
+            }
+        }
+    }
+
+    // ==========================================
+    // 5. 繪製函數
+    // ==========================================
+    function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // 換彈完成全螢幕綠光特效
+        if (Date.now() - flashGreenTime < 150) {
+            ctx.fillStyle = 'rgba(0, 255, 100, 0.15)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        // 畫玩家 (綠色)
+        ctx.fillStyle = '#2ecc71';
+        ctx.fillRect(player.x - player.size / 2, player.y - player.size / 2, player.size, player.size);
+        
+        // 畫準星指向線
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+        ctx.beginPath();
+        ctx.moveTo(player.x, player.y);
+        ctx.lineTo(mouse.x, mouse.y);
+        ctx.stroke();
+
+        // 畫玩家子彈 (黃色小圓)
+        ctx.fillStyle = '#f1c40f';
+        bullets.forEach(b => {
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
+            ctx.fill();
+        });
+
+        // 畫小怪 (紅色方塊)
+        ctx.fillStyle = '#e74c3c';
+        enemies.forEach(e => {
+            ctx.fillRect(e.x - e.size / 2, e.y - e.size / 2, e.size, e.size);
+        });
+
+        // 畫 Boss 
+        if (bossActive && boss) {
+            ctx.fillStyle = '#9b59b6'; // 紫紅色
+            ctx.fillRect(boss.x - boss.size / 2, boss.y - boss.size / 2, boss.size, boss.size);
+            
+            // 螢幕上方的 Boss 血條
+            const barWidth = canvas.width * 0.6;
+            const barHeight = 20;
+            const barX = (canvas.width - barWidth) / 2;
+            const barY = 30;
+            
+            ctx.fillStyle = '#333';
+            ctx.fillRect(barX, barY, barWidth, barHeight);
+            
+            const healthPct = boss.hp / boss.maxHp;
+            ctx.fillStyle = '#e74c3c';
+            ctx.fillRect(barX, barY, barWidth * healthPct, barHeight);
+            
+            ctx.fillStyle = 'white';
+            ctx.font = '16px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText("BOSS HP", canvas.width / 2, barY + 15);
+        }
+
+        // 畫 Boss 子彈 (橘紅色大圓)
+        ctx.fillStyle = '#e67e22';
+        bossBullets.forEach(bb => {
+            ctx.beginPath();
+            ctx.arc(bb.x, bb.y, bb.radius, 0, Math.PI * 2);
+            ctx.fill();
+        });
+
+        // --- UI：動態彈藥與進度條 ---
+        ctx.save();
+        ctx.translate(30, canvas.height - 40); // 基準點移到左下角
+        
+        // 動態進度條背景
+        ctx.fillStyle = '#333';
+        ctx.fillRect(0, 10, 200, 15);
+        
+        let barColor = '#2ecc71'; // 綠
+        if (ammo < 3) barColor = '#e74c3c'; // 紅
+
+        if (isReloading) {
+            ctx.fillStyle = '#888';
+            let progress = (Date.now() - reloadStartTime) / reloadDuration;
+            if (progress > 1) progress = 1;
+            ctx.fillRect(0, 10, 200 * progress, 15);
+            
+            // 換彈文字 (閃爍效果)
+            ctx.fillStyle = (Math.floor(Date.now() / 200) % 2 === 0) ? '#f1c40f' : '#888';
+            ctx.font = '24px Arial';
+            ctx.textAlign = 'left';
+            ctx.fillText(`RELOADING... ${Math.floor(progress * 100)}%`, 0, -5);
+        } else {
+            // 正常彈藥條填滿
+            ctx.fillStyle = barColor;
+            ctx.fillRect(0, 10, 200 * (ammo / maxAmmo), 15);
+            
+            // Ammo 文字 (帶有警告縮放與震動效果)
+            ctx.fillStyle = barColor;
+            ctx.font = `${24 * textScale}px Arial`;
+            ctx.textAlign = 'left';
+            
+            let shakeX = 0, shakeY = 0;
+            if (ammo < 3) {
+                shakeX = (Math.random() - 0.5) * 4;
+                shakeY = (Math.random() - 0.5) * 4;
+            }
+            ctx.fillText(`Ammo: ${ammo} / ${maxAmmo}`, 0 + shakeX, -5 + shakeY);
+        }
+        ctx.restore();
+
+        // UI：分數顯示
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '24px Arial';
+        ctx.textAlign = 'right';
+        ctx.fillText(`Score: ${score}`, canvas.width - 20, 40);
+        ctx.font = '16px Arial';
+        ctx.fillText(`Level: ${level}`, canvas.width - 20, 65);
+
+        // 遊戲結束畫面
+        if (gameOver) {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#ff4d4d';
+            ctx.font = '60px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2 - 20);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '24px Arial';
+            ctx.fillText(`Final Score: ${score}`, canvas.width / 2, canvas.height / 2 + 30);
+            ctx.font = '16px Arial';
+            ctx.fillText("點擊滑鼠左鍵重新開始", canvas.width / 2, canvas.height / 2 + 70);
+        }
+    }
+
+    // ==========================================
+    // 6. 遊戲主迴圈
+    // ==========================================
+    function loop() {
+        update();
+        draw();
+        requestAnimationFrame(loop);
+    }
+    
+    // 初始化開始
+    lastEnemySpawnTime = Date.now();
+    loop();
+
+</script>
+</body>
+</html>
